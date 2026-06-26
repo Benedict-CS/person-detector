@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual env
+.venv/
+venv/
+env/
+
+# YOLO model weights (auto-downloaded)
+*.pt
+*.onnx
+
+# Captured output
+runs/
+captures/
+*.mp4
+*.avi
+*.jpg
+*.png
+!docs/**/*.png
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Env
+.env
+.env.local
+!.env.example

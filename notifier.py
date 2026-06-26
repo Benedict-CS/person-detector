@@ -1,0 +1,80 @@
+"""Telegram notifier. Reads TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID from environment (.env)."""
+from __future__ import annotations
+
+import os
+import threading
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
+
+# Telegram's standard Bot API caps uploads at 50 MB
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+SEND_TIMEOUT = 30
+UPLOAD_TIMEOUT = 120
+
+
+class TelegramNotifier:
+    """Fire-and-forget Telegram notifier. Send calls dispatch to a background thread."""
+
+    def __init__(self, token: str, chat_id: str):
+        self.token = token
+        self.chat_id = chat_id
+        self.base = f"https://api.telegram.org/bot{token}"
+
+    @classmethod
+    def from_env(cls, env_path: Path | None = None) -> "TelegramNotifier | None":
+        if env_path and env_path.exists():
+            print(f"[telegram] loading credentials from {env_path}")
+            load_dotenv(env_path)
+        else:
+            print(f"[telegram] no .env at {env_path}, falling back to process environment")
+            load_dotenv()
+        token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+        print(f"[telegram] token present: {bool(token)}, chat_id present: {bool(chat_id)}")
+        if not token or not chat_id:
+            return None
+        return cls(token, chat_id)
+
+    def send_text(self, text: str) -> None:
+        threading.Thread(target=self._send_text, args=(text,), daemon=True).start()
+
+    def send_video(self, path: Path, caption: str = "") -> None:
+        threading.Thread(target=self._send_video, args=(path, caption), daemon=True).start()
+
+    def _send_text(self, text: str) -> None:
+        try:
+            r = requests.post(
+                f"{self.base}/sendMessage",
+                data={"chat_id": self.chat_id, "text": text},
+                timeout=SEND_TIMEOUT,
+            )
+            if not r.ok:
+                print(f"[telegram] sendMessage failed: {r.status_code} {r.text[:200]}")
+        except Exception as e:
+            print(f"[telegram] sendMessage error: {e}")
+
+    def _send_video(self, path: Path, caption: str) -> None:
+        try:
+            if not path.exists():
+                print(f"[telegram] video missing: {path}")
+                return
+            size = path.stat().st_size
+            if size > MAX_UPLOAD_BYTES:
+                self._send_text(
+                    f"{caption}\n(video {size / 1024 / 1024:.1f} MB exceeds Telegram's 50 MB "
+                    f"upload limit, file kept locally: {path.name})"
+                )
+                return
+            with path.open("rb") as f:
+                r = requests.post(
+                    f"{self.base}/sendVideo",
+                    data={"chat_id": self.chat_id, "caption": caption},
+                    files={"video": (path.name, f, "video/mp4")},
+                    timeout=UPLOAD_TIMEOUT,
+                )
+            if not r.ok:
+                print(f"[telegram] sendVideo failed: {r.status_code} {r.text[:200]}")
+        except Exception as e:
+            print(f"[telegram] sendVideo error: {e}")
