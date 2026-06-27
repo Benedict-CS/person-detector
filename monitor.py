@@ -7,6 +7,8 @@ Press q to quit, r to reset counts. Default crossing direction (vertical center 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
 import sys
 import time
 from pathlib import Path
@@ -15,6 +17,23 @@ import cv2
 from ultralytics import YOLO
 
 from notifier import TelegramNotifier
+
+
+@contextlib.contextmanager
+def suppress_stderr_fd():
+    """Redirect file descriptor 2 to devnull. Suppresses C-level prints (e.g. lap warnings).
+
+    Scope this as tightly as possible — anything inside also has its real stderr swallowed.
+    """
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    saved_fd = os.dup(2)
+    try:
+        os.dup2(devnull_fd, 2)
+        yield
+    finally:
+        os.dup2(saved_fd, 2)
+        os.close(devnull_fd)
+        os.close(saved_fd)
 
 PERSON_CLASS = 0  # COCO class id for "person"
 
@@ -29,6 +48,55 @@ def app_dir() -> Path:
 def signed_side(a: tuple[int, int], b: tuple[int, int], p: tuple[int, int]) -> float:
     """2D cross product. Sign tells which side of line A->B point p is on. Zero = on the line."""
     return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+
+class LightChangeDetector:
+    """Detect sudden room-brightness changes (lights on / off) and notify.
+
+    Compares the current frame's mean grayscale intensity against a rolling average
+    of the past `window_seconds`. Big jumps trigger an event, then go quiet for
+    `cooldown` seconds so a single switch doesn't spam.
+    """
+
+    def __init__(
+        self,
+        threshold: float = 30.0,
+        window_seconds: float = 2.0,
+        cooldown: float = 10.0,
+        notifier: TelegramNotifier | None = None,
+    ):
+        self.threshold = threshold
+        self.window_seconds = window_seconds
+        self.cooldown = cooldown
+        self.notifier = notifier
+        self.samples: list[tuple[float, float]] = []
+        self.last_event_t: float = 0.0
+
+    def update(self, frame) -> None:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        brightness = float(gray.mean())
+        now = time.time()
+
+        cutoff = now - self.window_seconds
+        self.samples = [(t, b) for t, b in self.samples if t >= cutoff]
+
+        if self.samples and now - self.last_event_t >= self.cooldown:
+            rolling_avg = sum(b for _, b in self.samples) / len(self.samples)
+            delta = brightness - rolling_avg
+            if delta > self.threshold:
+                self._fire("Lights ON", brightness, rolling_avg)
+            elif delta < -self.threshold:
+                self._fire("Lights OFF", brightness, rolling_avg)
+
+        self.samples.append((now, brightness))
+
+    def _fire(self, label: str, brightness: float, rolling_avg: float) -> None:
+        self.last_event_t = time.time()
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        msg = f"{label} at {ts} (brightness {rolling_avg:.0f} -> {brightness:.0f})"
+        print(f"[LIGHT] {msg}")
+        if self.notifier is not None:
+            self.notifier.send_text(msg)
 
 
 class EventRecorder:
@@ -138,6 +206,8 @@ def main(
     notify: bool = False,
     max_clip_seconds: float = 300.0,
     event_cooldown: float = 30.0,
+    detect_lights: bool = False,
+    light_threshold: float = 30.0,
 ) -> None:
     # Prefer a model file next to the script/exe so the bundled weights are found offline
     model_path = app_dir() / model_name
@@ -177,6 +247,11 @@ def main(
         if record else None
     )
 
+    light_detector = (
+        LightChangeDetector(threshold=light_threshold, notifier=notifier)
+        if detect_lights else None
+    )
+
     last_centers: dict[int, tuple[int, int]] = {}
     last_cross_at: dict[int, float] = {}
     counts = {"in": 0, "out": 0}
@@ -193,13 +268,18 @@ def main(
         # Keep a pristine copy for recording (no overlays)
         clean_frame = frame.copy() if not record_annotated else None
 
-        results = model.track(
-            frame,
-            conf=conf,
-            classes=[PERSON_CLASS],
-            persist=True,
-            verbose=False,
-        )[0]
+        if light_detector is not None:
+            light_detector.update(frame)
+
+        # Suppress lap's noisy "not enough matching points" line from ByteTrack
+        with suppress_stderr_fd():
+            results = model.track(
+                frame,
+                conf=conf,
+                classes=[PERSON_CLASS],
+                persist=True,
+                verbose=False,
+            )[0]
 
         count = 0
         current_ids: set[int] = set()
@@ -317,6 +397,12 @@ if __name__ == "__main__":
     p.add_argument("--event-cooldown", type=float, default=30.0,
                    help="After an event ends, ignore new detections for this many seconds "
                         "to avoid spamming when someone lingers near the door. Default 30.")
+    p.add_argument("--detect-lights", action="store_true",
+                   help="Also detect sudden room brightness changes (lights on / off) and send "
+                        "a Telegram text alert. Recording is not triggered for these events.")
+    p.add_argument("--light-threshold", type=float, default=30.0,
+                   help="Brightness jump (0-255) above the rolling average that counts as a "
+                        "light event. Default 30.")
     args = p.parse_args()
     try:
         main(
@@ -331,6 +417,8 @@ if __name__ == "__main__":
             notify=args.notify,
             max_clip_seconds=args.max_clip_seconds,
             event_cooldown=args.event_cooldown,
+            detect_lights=args.detect_lights,
+            light_threshold=args.light_threshold,
         )
     except KeyboardInterrupt:
         print("\nInterrupted")

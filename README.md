@@ -64,6 +64,8 @@ python monitor.py --max-clip-seconds 600        # split clips every 10 min (defa
 python monitor.py --max-clip-seconds 0          # don't split clips
 python monitor.py --event-cooldown 60           # ignore re-triggers for 60 s after an event ends (default 30)
 python monitor.py --event-cooldown 0            # no debounce — every disappear+reappear becomes a new event
+python monitor.py --detect-lights               # also alert on sudden room brightness changes
+python monitor.py --detect-lights --light-threshold 50   # less sensitive lights-on/off detection
 ```
 
 ### Telegram notifications (optional)
