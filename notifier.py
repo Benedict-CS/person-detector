@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from pathlib import Path
 
 import requests
@@ -15,15 +16,25 @@ UPLOAD_TIMEOUT = 120
 
 
 class TelegramNotifier:
-    """Fire-and-forget Telegram notifier. Send calls dispatch to a background thread."""
+    """Fire-and-forget Telegram notifier. Send calls dispatch to a background thread.
 
-    def __init__(self, token: str, chat_id: str):
+    `location` is a short label (e.g. "dorm") prepended as "[dorm] ..." to every text and
+    video caption, so multiple deployments writing to the same chat are distinguishable.
+    """
+
+    def __init__(self, token: str, chat_id: str, location: str = ""):
         self.token = token
         self.chat_id = chat_id
+        self.location = location.strip()
         self.base = f"https://api.telegram.org/bot{token}"
+        # Track dispatched send threads so close() can wait for in-flight uploads
+        self._threads: list[threading.Thread] = []
+        self._threads_lock = threading.Lock()
 
     @classmethod
-    def from_env(cls, env_path: Path | None = None) -> "TelegramNotifier | None":
+    def from_env(
+        cls, env_path: Path | None = None, location_override: str | None = None
+    ) -> "TelegramNotifier | None":
         if env_path and env_path.exists():
             print(f"[telegram] loading credentials from {env_path}")
             load_dotenv(env_path)
@@ -32,16 +43,47 @@ class TelegramNotifier:
             load_dotenv()
         token = os.environ.get("TELEGRAM_BOT_TOKEN")
         chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-        print(f"[telegram] token present: {bool(token)}, chat_id present: {bool(chat_id)}")
+        location = (location_override or os.environ.get("LOCATION", "")).strip()
+        print(
+            f"[telegram] token present: {bool(token)}, chat_id present: {bool(chat_id)}, "
+            f"location: {location or '(none)'}"
+        )
         if not token or not chat_id:
             return None
-        return cls(token, chat_id)
+        return cls(token, chat_id, location=location)
+
+    def _decorate(self, text: str) -> str:
+        return f"[{self.location}] {text}" if self.location else text
+
+    def _dispatch(self, target, args: tuple) -> None:
+        t = threading.Thread(target=target, args=args, daemon=True)
+        with self._threads_lock:
+            # Prune finished threads so the list doesn't grow without bound
+            self._threads = [x for x in self._threads if x.is_alive()]
+            self._threads.append(t)
+        t.start()
 
     def send_text(self, text: str) -> None:
-        threading.Thread(target=self._send_text, args=(text,), daemon=True).start()
+        self._dispatch(self._send_text, (self._decorate(text),))
 
     def send_video(self, path: Path, caption: str = "") -> None:
-        threading.Thread(target=self._send_video, args=(path, caption), daemon=True).start()
+        self._dispatch(self._send_video, (path, self._decorate(caption)))
+
+    def close(self, timeout: float = 30.0) -> None:
+        """Wait for in-flight sends to finish. Call before the process exits.
+
+        Send threads are daemons, so they are killed the instant the interpreter exits —
+        without this the final event clip (dispatched right before shutdown) is often never
+        actually uploaded. Bounded by `timeout` so a hung network can't block exit forever.
+        """
+        with self._threads_lock:
+            threads = [t for t in self._threads if t.is_alive()]
+        deadline = time.monotonic() + timeout
+        for t in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(remaining)
 
     def _send_text(self, text: str) -> None:
         try:

@@ -40,8 +40,19 @@ Ctrl+C doesn't dump a traceback.
   (`clean_frame = frame.copy()` taken before drawing). `--record-annotated` writes the version
   with overlays. The on-screen REC badge is drawn after `recorder.update()`, so it is never
   baked into the saved file.
+  - **Event cooldown** (`--event-cooldown`, default 30 s): after an event ends, new detections
+    are ignored for this long so someone lingering near a door doesn't spawn a burst of clips.
+  - **Clip splitting** (`--max-clip-seconds`, default 300 s, 0 = off): a long event is rotated
+    into multiple clips mid-event so each Telegram upload stays under the 50 MB cap. Rotation is
+    tagged `is_event_end=False` so it does not start the cooldown timer.
+- **Light change detection** (`--detect-lights`): `LightChangeDetector` tracks mean frame
+  brightness over a rolling `window_seconds` and fires a Telegram **text** alert (no recording)
+  when the delta exceeds `--light-threshold`, then stays quiet for `cooldown` seconds.
 - **FPS**: rolling 1-second window. The measured FPS is what the VideoWriter uses, so playback
   speed matches reality.
+- **Cleanup**: the capture loop runs inside `try/finally`, so `recorder.close()` (flush + send
+  the final clip), `notifier.close()` (await in-flight uploads), `cap.release()`, and
+  `cv2.destroyAllWindows()` all run even on Ctrl+C or an unexpected exception mid-loop.
 
 ## Telegram notifier
 
@@ -49,11 +60,15 @@ Ctrl+C doesn't dump a traceback.
   The `.env` file lives next to the script / exe (`app_dir() / ".env"`) and is `.gitignore`d.
   `.env.example` is committed as a template.
 - `send_text()` / `send_video()` dispatch to a daemon thread so the main loop never blocks on the
-  network. Failures print but do not raise.
+  network. Failures print but do not raise. Dispatched threads are tracked so `close()` can
+  `join()` them (bounded by a timeout) before the process exits — otherwise the daemon carrying
+  the **final** clip is killed at interpreter shutdown and that upload silently never happens.
+- `--location` (or `LOCATION` in `.env`) prepends `[label]` to every message/caption so several
+  deployments sharing one chat stay distinguishable. The CLI flag overrides the `.env` value.
 - Telegram bot API uploads max 50 MB. When a clip is bigger we fall back to a text-only notice;
   the file stays in `captures/` for the user to retrieve manually.
 - `EventRecorder` calls `send_text` when an event starts and `send_video` when it ends. Line
-  crossings do **not** notify — they would be too noisy.
+  crossings do **not** notify — they would be too noisy. `LightChangeDetector` sends text only.
 
 ## PyInstaller build
 

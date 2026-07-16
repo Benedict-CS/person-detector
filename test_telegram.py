@@ -1,5 +1,4 @@
 """One-shot smoke test for the Telegram notifier. Sends a single test message."""
-import time
 from pathlib import Path
 
 from notifier import TelegramNotifier
@@ -14,8 +13,8 @@ def main() -> None:
         )
     print("Sending test message...")
     notifier.send_text("person-detector: Telegram notifier test OK")
-    # The send is dispatched on a background thread; wait briefly so it can finish
-    time.sleep(5)
+    # The send is dispatched on a background thread; block until it finishes
+    notifier.close()
     print("Done. Check your Telegram chat.")
 
 

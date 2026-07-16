@@ -208,6 +208,7 @@ def main(
     event_cooldown: float = 30.0,
     detect_lights: bool = False,
     light_threshold: float = 30.0,
+    location: str | None = None,
 ) -> None:
     # Prefer a model file next to the script/exe so the bundled weights are found offline
     model_path = app_dir() / model_name
@@ -230,7 +231,9 @@ def main(
 
     notifier: TelegramNotifier | None = None
     if notify:
-        notifier = TelegramNotifier.from_env(app_dir() / ".env")
+        notifier = TelegramNotifier.from_env(
+            app_dir() / ".env", location_override=location
+        )
         if notifier is None:
             print("[telegram] --notify set but TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID missing; "
                   "notifications disabled. Copy .env.example to .env and fill in values.")
@@ -260,109 +263,113 @@ def main(
     fps_frames = 0
     fps = 0.0
 
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
 
-        # Keep a pristine copy for recording (no overlays)
-        clean_frame = frame.copy() if not record_annotated else None
+            # Keep a pristine copy for recording (no overlays)
+            clean_frame = frame.copy() if not record_annotated else None
 
-        if light_detector is not None:
-            light_detector.update(frame)
+            if light_detector is not None:
+                light_detector.update(frame)
 
-        # Suppress lap's noisy "not enough matching points" line from ByteTrack
-        with suppress_stderr_fd():
-            results = model.track(
-                frame,
-                conf=conf,
-                classes=[PERSON_CLASS],
-                persist=True,
-                verbose=False,
-            )[0]
+            # Suppress lap's noisy "not enough matching points" line from ByteTrack
+            with suppress_stderr_fd():
+                results = model.track(
+                    frame,
+                    conf=conf,
+                    classes=[PERSON_CLASS],
+                    persist=True,
+                    verbose=False,
+                )[0]
 
-        count = 0
-        current_ids: set[int] = set()
-        boxes = results.boxes
-        if boxes is not None and boxes.id is not None:
-            for box in boxes:
-                tid = int(box.id[0])
-                current_ids.add(tid)
-                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                c = float(box.conf[0])
-                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+            count = 0
+            current_ids: set[int] = set()
+            boxes = results.boxes
+            if boxes is not None and boxes.id is not None:
+                for box in boxes:
+                    tid = int(box.id[0])
+                    current_ids.add(tid)
+                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                    c = float(box.conf[0])
+                    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
 
-                if show_line:
-                    prev = last_centers.get(tid)
-                    if prev is not None:
-                        s_prev = signed_side(line_a, line_b, prev)
-                        s_curr = signed_side(line_a, line_b, (cx, cy))
-                        now = time.time()
-                        cooled = now - last_cross_at.get(tid, 0.0) >= cross_cooldown
-                        if cooled and s_prev > 0 and s_curr <= 0:
-                            counts["in"] += 1
-                            last_cross_at[tid] = now
-                            print(f"[{time.strftime('%H:%M:%S')}] ID {tid} crossed IN  (in={counts['in']})")
-                        elif cooled and s_prev < 0 and s_curr >= 0:
-                            counts["out"] += 1
-                            last_cross_at[tid] = now
-                            print(f"[{time.strftime('%H:%M:%S')}] ID {tid} crossed OUT (out={counts['out']})")
-                    last_centers[tid] = (cx, cy)
+                    if show_line:
+                        prev = last_centers.get(tid)
+                        if prev is not None:
+                            s_prev = signed_side(line_a, line_b, prev)
+                            s_curr = signed_side(line_a, line_b, (cx, cy))
+                            now = time.time()
+                            cooled = now - last_cross_at.get(tid, 0.0) >= cross_cooldown
+                            if cooled and s_prev > 0 and s_curr <= 0:
+                                counts["in"] += 1
+                                last_cross_at[tid] = now
+                                print(f"[{time.strftime('%H:%M:%S')}] ID {tid} crossed IN  (in={counts['in']})")
+                            elif cooled and s_prev < 0 and s_curr >= 0:
+                                counts["out"] += 1
+                                last_cross_at[tid] = now
+                                print(f"[{time.strftime('%H:%M:%S')}] ID {tid} crossed OUT (out={counts['out']})")
+                        last_centers[tid] = (cx, cy)
 
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                cv2.putText(
-                    frame, f"#{tid} {c:.2f}", (x1, max(0, y1 - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1,
-                )
-                cv2.circle(frame, (cx, cy), 4, (0, 0, 255), -1)
-                count += 1
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                    cv2.putText(
+                        frame, f"#{tid} {c:.2f}", (x1, max(0, y1 - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1,
+                    )
+                    cv2.circle(frame, (cx, cy), 4, (0, 0, 255), -1)
+                    count += 1
 
-        # Drop state for IDs that disappeared this frame so memory doesn't grow unbounded
-        last_centers = {tid: c for tid, c in last_centers.items() if tid in current_ids}
-        last_cross_at = {tid: t for tid, t in last_cross_at.items() if tid in current_ids}
+            # Drop state for IDs that disappeared this frame so memory doesn't grow unbounded
+            last_centers = {tid: c for tid, c in last_centers.items() if tid in current_ids}
+            last_cross_at = {tid: t for tid, t in last_cross_at.items() if tid in current_ids}
 
-        # Rolling FPS
-        fps_frames += 1
-        elapsed = time.time() - fps_t
-        if elapsed >= 1.0:
-            fps = fps_frames / elapsed
-            fps_t = time.time()
-            fps_frames = 0
+            # Rolling FPS
+            fps_frames += 1
+            elapsed = time.time() - fps_t
+            if elapsed >= 1.0:
+                fps = fps_frames / elapsed
+                fps_t = time.time()
+                fps_frames = 0
 
-        # Draw the virtual line (only when line counting is enabled)
-        if show_line:
-            cv2.line(frame, line_a, line_b, (255, 0, 255), 2)
+            # Draw the virtual line (only when line counting is enabled)
+            if show_line:
+                cv2.line(frame, line_a, line_b, (255, 0, 255), 2)
 
-        # Top-left HUD
-        hud = (
-            f"people:{count}  in:{counts['in']}  out:{counts['out']}  fps:{fps:.1f}"
-            if show_line
-            else f"people:{count}  fps:{fps:.1f}"
-        )
-        cv2.putText(frame, hud, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+            # Top-left HUD
+            hud = (
+                f"people:{count}  in:{counts['in']}  out:{counts['out']}  fps:{fps:.1f}"
+                if show_line
+                else f"people:{count}  fps:{fps:.1f}"
+            )
+            cv2.putText(frame, hud, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
 
-        # Write to recorder. Default writes the clean copy; --record-annotated keeps overlays.
+            # Write to recorder. Default writes the clean copy; --record-annotated keeps overlays.
+            if recorder is not None:
+                record_target = frame if record_annotated else clean_frame
+                recorder.update(record_target, person_present=count > 0, fps=fps)
+                # The REC badge is drawn after recorder.update(), so it stays out of the saved file
+                if recorder.writer is not None:
+                    cv2.circle(frame, (width - 25, 25), 9, (0, 0, 255), -1)
+                    cv2.putText(frame, "REC", (width - 65, 30),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+
+            cv2.imshow("monitor (q=quit, r=reset)", frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+            elif key == ord("r"):
+                counts["in"] = counts["out"] = 0
+                print("Counts reset")
+
+    finally:
         if recorder is not None:
-            record_target = frame if record_annotated else clean_frame
-            recorder.update(record_target, person_present=count > 0, fps=fps)
-            # The REC badge is drawn after recorder.update(), so it stays out of the saved file
-            if recorder.writer is not None:
-                cv2.circle(frame, (width - 25, 25), 9, (0, 0, 255), -1)
-                cv2.putText(frame, "REC", (width - 65, 30),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-
-        cv2.imshow("monitor (q=quit, r=reset)", frame)
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("q"):
-            break
-        elif key == ord("r"):
-            counts["in"] = counts["out"] = 0
-            print("Counts reset")
-
-    if recorder is not None:
-        recorder.close()
-    cap.release()
-    cv2.destroyAllWindows()
+            recorder.close()
+        if notifier is not None:
+            notifier.close()
+        cap.release()
+        cv2.destroyAllWindows()
     print(f"Final counts: in={counts['in']} out={counts['out']}")
 
 
@@ -403,6 +410,9 @@ if __name__ == "__main__":
     p.add_argument("--light-threshold", type=float, default=30.0,
                    help="Brightness jump (0-255) above the rolling average that counts as a "
                         "light event. Default 30.")
+    p.add_argument("--location", default=None,
+                   help="Short label prepended to every Telegram message, e.g. 'dorm'. "
+                        "Overrides the LOCATION variable in .env.")
     args = p.parse_args()
     try:
         main(
@@ -419,6 +429,7 @@ if __name__ == "__main__":
             event_cooldown=args.event_cooldown,
             detect_lights=args.detect_lights,
             light_threshold=args.light_threshold,
+            location=args.location,
         )
     except KeyboardInterrupt:
         print("\nInterrupted")
